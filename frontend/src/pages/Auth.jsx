@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/contexts';
 import { Swords, Loader2 } from 'lucide-react';
 import api from '../utils/api';
 
@@ -8,9 +8,6 @@ import api from '../utils/api';
 const validateEmail = (email) => {
   const regex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
   if (!regex.test(email)) return { isValid: false, message: "Please enter a valid email format." };
-  const domain = email.split('@')[1].toLowerCase();
-  const allowedDomains = ['gmail.com', 'yahoo.com', 'yahoo.co.in', 'outlook.com', 'hotmail.com', 'icloud.com', 'dtu.ac.in'];
-  if (!allowedDomains.includes(domain)) return { isValid: false, message: "Please use a supported email provider." };
   return { isValid: true };
 };
 
@@ -18,21 +15,22 @@ export default function Auth() {
   const location = useLocation();
   const navigate = useNavigate();
   const { login } = useAuth();
-  
+
   const [isLogin, setIsLogin] = useState(location.state?.isLogin ?? true);
-  
+
   const [formData, setFormData] = useState({
     username: '',
     email: '',
     password: '',
     confirmPassword: ''
   });
-  
+
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isLoading) return;
     setError('');
     setIsLoading(true);
 
@@ -40,34 +38,34 @@ export default function Auth() {
       if (formData.password !== formData.confirmPassword) {
         setError('Passwords do not match!');
         setIsLoading(false);
-        return; 
+        return;
       }
       const emailValidation = validateEmail(formData.email);
       if (!emailValidation.isValid) {
         setError(emailValidation.message);
         setIsLoading(false);
-        return; 
+        return;
       }
-      
+
       try {
         const response = await api.post('/auth/register', {
           username: formData.username,
           email: formData.email,
           password: formData.password
         });
-        login(response.data); 
-        navigate('/dashboard', { replace: true }); 
+        login(response.data);
+        navigate('/dashboard', { replace: true });
       } catch (err) {
         setError(err.response?.data?.message || 'Registration failed');
       } finally {
         setIsLoading(false);
       }
-    } 
+    }
     else {
       try {
-        const response = await api.post('/auth/login', { 
-          username: formData.username, 
-          password: formData.password 
+        const response = await api.post('/auth/login', {
+          username: formData.username,
+          password: formData.password
         });
         login(response.data);
         navigate('/dashboard', { replace: true });
@@ -97,16 +95,17 @@ export default function Auth() {
           </p>
         </div>
 
+        {!isLogin && <p className="text-sm text-zinc-300 mb-3">Use at least 8 characters for your password.</p>}
         {error && (
           <div className="mb-8 p-4 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-500 text-sm font-medium tracking-wide text-center shadow-[0_0_15px_rgba(225,29,72,0.1)]">
-            {error}
+            <span role="alert">{error}</span>
           </div>
         )}
 
         <form onSubmit={handleSubmit} className="space-y-5">
-          <input 
-            type="text" 
-            placeholder="Username" 
+          <input
+            type="text"
+            aria-label="Username" autoComplete="username" placeholder="Username"
             value={formData.username}
             onChange={(e) => setFormData({...formData, username: e.target.value})}
             required
@@ -114,9 +113,9 @@ export default function Auth() {
           />
 
           {!isLogin && (
-            <input 
-              type="email" 
-              placeholder="Email Address" 
+            <input
+              type="email"
+              aria-label="Email Address" autoComplete="email" placeholder="Email Address"
               value={formData.email}
               onChange={(e) => setFormData({...formData, email: e.target.value})}
               required
@@ -124,9 +123,9 @@ export default function Auth() {
             />
           )}
 
-          <input 
-            type="password" 
-            placeholder="Password" 
+          <input
+            type="password"
+            aria-label="Password" autoComplete={isLogin ? 'current-password' : 'new-password'} minLength={isLogin ? 1 : 8} placeholder="Password"
             value={formData.password}
             onChange={(e) => setFormData({...formData, password: e.target.value})}
             required
@@ -134,9 +133,9 @@ export default function Auth() {
           />
 
           {!isLogin && (
-            <input 
-              type="password" 
-              placeholder="Confirm Password" 
+            <input
+              type="password"
+              aria-label="Confirm Password" autoComplete="new-password" placeholder="Confirm Password"
               value={formData.confirmPassword}
               onChange={(e) => setFormData({...formData, confirmPassword: e.target.value})}
               required
@@ -144,8 +143,8 @@ export default function Auth() {
             />
           )}
 
-          <button 
-            type="submit" 
+          <button
+            type="submit"
             disabled={isLoading}
             className="w-full bg-amber-500 hover:bg-amber-400 text-black font-bold text-base tracking-wide p-4 rounded-xl transition-all duration-300 mt-4 flex justify-center items-center h-14 shadow-[0_0_20px_rgba(245,158,11,0.2)] hover:shadow-[0_0_30px_rgba(245,158,11,0.4)] disabled:opacity-50"
           >
@@ -154,7 +153,7 @@ export default function Auth() {
         </form>
 
         <div className="mt-8 text-center">
-          <button 
+          <button
             type="button"
             onClick={() => {
               setIsLogin(!isLogin);

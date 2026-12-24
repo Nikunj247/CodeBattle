@@ -1,17 +1,23 @@
 import Problem from '../models/Problem.js';
+import { validId } from '../middleware/auth.js';
 
-// @desc    Fetch all problems
-// @route   GET /api/problems
-// @access  Public
-export const getProblems = async (req, res) => {
-  try {
-    // Fetch all problems from the database, but exclude the hidden test cases 
-    // so users can't cheat by looking at the network tab!
-    const problems = await Problem.find({}).select('-testCases');
-    
-    res.status(200).json(problems);
-  } catch (error) {
-    console.error(`Error fetching problems: ${error.message}`);
-    res.status(500).json({ message: 'Server Error: Could not fetch problems' });
+export async function getProblems(req, res, next) {
+  const ids = req.query.ids;
+  const list = typeof ids === 'string' ? ids.split(',') : [];
+  if (ids !== undefined && (!list.length || list.length > 3 || !list.every(validId))) {
+    return res.status(400).json({ message: 'Invalid problem selection.' });
   }
-};
+  try {
+    const fields =
+      req.query.summary === '1'
+        ? 'title difficulty topic topics'
+        : 'title difficulty topic topics description starterCode';
+    res.json(
+      await Problem.find(list.length ? { _id: { $in: list } } : {})
+        .select(fields)
+        .lean(),
+    );
+  } catch (error) {
+    next(error);
+  }
+}

@@ -1,19 +1,24 @@
 {
-  "name": "my_project_pls",
+  "name": "codebattle",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Competitive programming practice and live duels",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "npm --prefix backend test",
+    "test:integration": "npm --prefix backend run test:integration",
+    "lint": "npm --prefix frontend run lint",
+    "build": "npm --prefix frontend run build",
+    "start": "npm --prefix backend start",
+    "test:browser": "node tests/browser.mjs"
   },
   "keywords": [],
-  "author": "",
+  "author": "Nikunj Madaan",
   "license": "ISC",
   "type": "commonjs",
-  "dependencies": {
-    "cors": "^2.8.6",
-    "dotenv": "^17.4.2",
-    "express": "^5.2.1",
-    "mongoose": "^9.6.2"
+  "private": true,
+  "engines": {
+    "node": ">=22.13.0 <23 || >=24"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
   }
 }

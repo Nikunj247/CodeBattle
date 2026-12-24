@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
-import { useAuth } from '../context/AuthContext';
+import { useState, useEffect } from 'react';
+import { useAuth } from '../context/contexts';
 import { useNavigate } from 'react-router-dom';
 import { Swords, Trophy, Zap, Clock, Shield, Target, Flame, Crown, Star, Diamond, Lock, Loader2, ChevronRight } from 'lucide-react';
 import api from '../utils/api';
-import { useSocket } from '../context/SocketContext'; 
+import { useSocket } from '../context/contexts';
 import { getRankInfo, BADGE_DEFINITIONS, getEarnedBadgeIds, PROBLEM_TOPICS } from '../utils/constants';
 
 const IconMap = { Flame, Shield, Zap, Target, Crown, Star, Diamond, Swords, Trophy };
@@ -15,8 +15,10 @@ export default function Dashboard() {
 
   const [recentMatches, setRecentMatches] = useState([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
-  const [currentElo, setCurrentElo] = useState(user?.eloRating || 1200);
+  const [currentElo, setCurrentElo] = useState(user?.eloRating ?? 1000);
 
+  const [stats, setStats] = useState({});
+  const [error, setError] = useState('');
   const [duelCode, setDuelCode] = useState('');
   const [generatedDuel, setGeneratedDuel] = useState(null);
   const [duelQCount, setDuelQCount] = useState(2);
@@ -26,30 +28,37 @@ export default function Dashboard() {
     if (!socket) return;
 
     const onDuelCreated = ({ duelId }) => setGeneratedDuel(duelId);
-    const onMatchError = (msg) => alert(`🚨 Command Rejected: ${msg}`); 
+    const onMatchError = () => setGeneratedDuel(null);
 
     socket.on('private_duel_created', onDuelCreated);
     socket.on('match_error', onMatchError);
+    socket.on('disconnect', onMatchError);
 
     return () => {
       socket.off('private_duel_created', onDuelCreated);
       socket.off('match_error', onMatchError);
+      socket.off('disconnect', onMatchError);
+      socket.emit('cancel_private_duel', {});
     }
-  }, [socket]); 
+  }, [socket]);
 
   const handleCreateDuel = () => {
+    if (!socket?.connected) return setError("Waiting for the arena server. Please retry.");
+    setError("");
     if (socket && user) {
-      socket.emit('create_private_duel', { 
-        userId: user._id, 
-        questionCount: duelQCount, 
-        topic: duelTopic 
+      socket.emit('create_private_duel', {
+
+        questionCount: duelQCount,
+        topic: duelTopic
       });
     }
   };
 
   const handleJoinDuel = () => {
+    if (!socket?.connected) return setError("Waiting for the arena server. Please retry.");
+    setError("");
     if (socket && user && duelCode) {
-      socket.emit('join_private_duel', { duelId: duelCode, userId: user._id });
+      socket.emit('join_private_duel', { duelId: duelCode });
     }
   };
 
@@ -69,9 +78,10 @@ export default function Dashboard() {
         setRecentMatches(matchRes.data);
 
         const userRes = await api.get(`/users/${user._id}`);
-        if (userRes.data?.eloRating) setCurrentElo(userRes.data.eloRating);
-      } catch (error) {
-        console.error("Failed to fetch dashboard data:", error);
+        setStats(userRes.data);
+        if (userRes.data?.eloRating !== undefined) setCurrentElo(userRes.data.eloRating);
+      } catch {
+        setError('Could not load your history. Refresh to retry.');
       } finally {
         setIsLoadingHistory(false);
       }
@@ -79,7 +89,7 @@ export default function Dashboard() {
     fetchDashboardData();
   }, [user]);
 
-  const handleQueueClick = () => navigate('/contest'); 
+  const handleQueueClick = () => navigate('/contest');
 
   if (!user) return (
     <div className="min-h-screen bg-[#050505] flex items-center justify-center text-neutral-400">
@@ -87,38 +97,30 @@ export default function Dashboard() {
     </div>
   );
 
-  const totalMatches = recentMatches.length;
-  const wins = recentMatches.filter(match => match.winner._id === user._id).length;
-  const winRate = totalMatches > 0 ? Math.round((wins / totalMatches) * 100) : 0;
-  
-  let currentStreak = 0;
-  for (const match of recentMatches) {
-    if (match.winner._id === user._id) currentStreak++;
-    else break; 
-  }
-
+  const { matchesPlayed: totalMatches = 0, wins = 0, currentStreak = 0 } = stats;
+  const winRate = totalMatches ? Math.round(wins * 100 / totalMatches) : 0;
   const earnedBadgeIds = getEarnedBadgeIds(totalMatches, wins, currentStreak, currentElo);
 
   return (
     <div className="min-h-[calc(100vh-73px)] bg-[#050505] text-neutral-200 p-8 font-sans selection:bg-amber-500/30">
       <div className="max-w-6xl mx-auto space-y-8">
-        
-        {/* HEADER: Profile & Rank */}
+
+        {error && <p role="alert">{error}</p>}
         <div className="bg-[#0a0a0a] border border-white/5 rounded-3xl p-8 flex flex-col md:flex-row items-center justify-between gap-6 relative overflow-hidden shadow-xl">
-          <div className="flex items-center space-x-6 z-10">
-            <div className="w-24 h-24 bg-[#111] border border-amber-500/30 rounded-2xl flex items-center justify-center text-amber-500 relative overflow-hidden group">
+          <div className="flex items-center gap-3 z-10 max-w-full min-w-0">
+            <div className="w-12 h-12 sm:w-24 sm:h-24 bg-[#111] border border-amber-500/30 rounded-2xl flex items-center justify-center text-amber-500 relative overflow-hidden group">
               <Trophy size={40} strokeWidth={1.5} className="group-hover:scale-110 transition-transform duration-500" />
             </div>
             <div>
               <h1 className="text-3xl font-bold text-white tracking-widest">{user.username}</h1>
               <p className="text-neutral-400 font-mono text-sm flex items-center mt-2">
                 <span className="inline-block w-2 h-2 rounded-full bg-green-500 mr-2 animate-pulse"></span>
-                Online & Ready
+                Player profile
               </p>
             </div>
           </div>
 
-          <div className="flex items-center space-x-10 z-10 bg-[#111] px-8 py-5 rounded-2xl border border-white/5 shadow-inner">
+          <div className="flex items-center gap-4 sm:gap-10 z-10 bg-[#111] px-3 sm:px-8 py-5 rounded-2xl border border-white/5 shadow-inner">
             <div className="text-center">
               <p className="text-[10px] font-mono font-semibold text-neutral-500 uppercase tracking-widest mb-2">
                 {getRankInfo(currentElo).name}
@@ -140,10 +142,10 @@ export default function Dashboard() {
 
         {/* MAIN CONTENT GRID */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-          
+
           {/* LEFT COLUMN */}
           <div className="space-y-6">
-            <button 
+            <button
               onClick={handleQueueClick}
               className="group relative w-full p-6 rounded-2xl font-bold text-lg uppercase tracking-widest transition-all duration-300 flex items-center justify-center space-x-3 bg-amber-500 hover:bg-amber-400 text-black shadow-lg hover:-translate-y-1 overflow-hidden"
             >
@@ -166,7 +168,7 @@ export default function Dashboard() {
                     Waiting for opponent...
                   </p>
                   {/* === NEW CANCEL BUTTON === */}
-                  <button 
+                  <button
                     onClick={handleCancelDuel}
                     className="mt-4 w-full py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 text-[10px] font-mono font-bold uppercase tracking-widest rounded-lg border border-rose-500/20 transition-colors"
                   >
@@ -176,8 +178,8 @@ export default function Dashboard() {
               ) : (
                 <div className="space-y-3">
                   <div className="grid grid-cols-2 gap-2">
-                    <select 
-                      value={duelQCount} 
+                    <select
+                      aria-label="Duel length" value={duelQCount}
                       onChange={(e) => setDuelQCount(Number(e.target.value))}
                       className="bg-[#111] border border-white/10 rounded-lg p-2 text-[10px] font-mono text-neutral-300 outline-none focus:border-rose-500/50"
                     >
@@ -185,8 +187,8 @@ export default function Dashboard() {
                       <option value={2}>2 Questions</option>
                       <option value={3}>3 Questions</option>
                     </select>
-                    <select 
-                      value={duelTopic} 
+                    <select
+                      aria-label="Duel topic" value={duelTopic}
                       onChange={(e) => setDuelTopic(e.target.value)}
                       className="bg-[#111] border border-white/10 rounded-lg p-2 text-[10px] font-mono text-neutral-300 outline-none focus:border-rose-500/50"
                     >
@@ -211,10 +213,10 @@ export default function Dashboard() {
                 <input
                   type="text"
                   placeholder="ENTER CODE"
-                  value={duelCode}
+                  aria-label="Duel code" value={duelCode}
                   onChange={(e) => setDuelCode(e.target.value.toUpperCase())}
                   maxLength={6}
-                  className="flex-1 bg-[#111] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-center text-white focus:outline-none focus:border-rose-500/50 placeholder:text-neutral-600"
+                  className="min-w-0 flex-1 bg-[#111] border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-center text-white focus:outline-none focus:border-rose-500/50 placeholder:text-neutral-600"
                 />
                 <button
                   onClick={handleJoinDuel}
@@ -236,13 +238,13 @@ export default function Dashboard() {
                   {earnedBadgeIds.length} / {BADGE_DEFINITIONS.length}
                 </span>
               </div>
-              
+
               <div className="flex-1 overflow-y-auto custom-scrollbar pr-2 space-y-3 relative z-10">
                 {[...BADGE_DEFINITIONS]
                   .sort((a, b) => {
                     const aEarned = earnedBadgeIds.includes(a.id);
                     const bEarned = earnedBadgeIds.includes(b.id);
-                    return bEarned - aEarned; 
+                    return bEarned - aEarned;
                   })
                   .map((badge) => {
                     const isUnlocked = earnedBadgeIds.includes(badge.id);
@@ -250,11 +252,11 @@ export default function Dashboard() {
                     const cleanBorder = isUnlocked ? badge.border.replace('border-', '') : '';
 
                     return (
-                      <div 
-                        key={badge.id} 
+                      <div
+                        key={badge.id}
                         className={`group relative flex items-center p-4 rounded-2xl border transition-all duration-300 ${
-                          isUnlocked 
-                            ? `bg-[#111] border-${cleanBorder} hover:border-${cleanBorder}/70 shadow-sm overflow-hidden hover:-translate-y-0.5` 
+                          isUnlocked
+                            ? `bg-[#111] border-${cleanBorder} hover:border-${cleanBorder}/70 shadow-sm overflow-hidden hover:-translate-y-0.5`
                             : 'bg-white/[0.02] border-white/5 grayscale opacity-50 hover:opacity-80 hover:bg-white/[0.04]'
                         }`}
                       >
@@ -287,7 +289,7 @@ export default function Dashboard() {
               <Clock className="text-amber-500" size={20} strokeWidth={2} />
               <span>Combat Logs</span>
             </h2>
-            
+
             <div className="flex-1 overflow-y-auto custom-scrollbar pr-2 space-y-3 relative z-10">
               {isLoadingHistory ? (
                 <div className="w-full h-full flex flex-col items-center justify-center text-neutral-500 space-y-3">
@@ -296,7 +298,7 @@ export default function Dashboard() {
                 </div>
               ) : recentMatches.length > 0 ? (
                 recentMatches.map((match) => {
-                  const isWinner = match.winner._id === user._id;
+                  const isWinner = match.winner?._id === user._id;
                   const opponent = isWinner ? match.loser : match.winner;
                   const eloChange = isWinner ? `+${match.eloChanges.winnerGain}` : `-${Math.abs(match.eloChanges.loserLoss)}`;
                   const matchDate = new Date(match.createdAt);
@@ -308,10 +310,10 @@ export default function Dashboard() {
                         <div className={`w-2 h-12 rounded-full ${isWinner ? 'bg-green-500' : 'bg-red-500'}`}></div>
                         <div>
                           <h3 className="font-semibold text-neutral-200 tracking-wide truncate max-w-[200px] md:max-w-xs group-hover:text-white transition-colors">
-                            {match.problems.map(p => p.title).join(' & ')}
+                            {match.problems.map(p => p?.title).join(' & ')}
                           </h3>
                           <p className="text-xs font-mono text-neutral-500 mt-1.5">
-                            vs <span className="font-semibold text-neutral-300">{opponent.username}</span>
+                            vs <span className="font-semibold text-neutral-300">{opponent?.username ?? 'Former player'}</span>
                           </p>
                         </div>
                       </div>

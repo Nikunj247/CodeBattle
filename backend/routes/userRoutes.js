@@ -1,32 +1,25 @@
 import express from 'express';
 import User from '../models/User.js';
-import { protect } from '../middleware/auth.js';
+import { statsFor } from '../services/results.js';
+import { protect, ownerOnly } from '../middleware/auth.js';
 
 const router = express.Router();
-
-// GET top 50 users by Elo Rating
-router.get('/leaderboard', protect, async (req, res) => {
+router.use(protect);
+router.get('/leaderboard', async (req, res, next) => {
   try {
-    // Find all users, grab only their username and elo, sort descending, limit 50
-    const topUsers = await User.find()
-      .select('username eloRating') 
-      .sort({ eloRating: -1 }) 
-      .limit(50);
-      
-    res.json(topUsers);
+    res.json(await User.find().select('username eloRating').sort({ eloRating: -1, _id: 1 }).limit(50).lean());
   } catch (error) {
-    console.error("Error fetching leaderboard:", error);
-    res.status(500).json({ error: "Failed to fetch leaderboard" });
+    next(error);
   }
 });
 
-router.get('/:userId', protect, async (req, res) => {
+router.get('/:userId', ownerOnly, async (req, res, next) => {
   try {
-    const user = await User.findById(req.params.userId).select('username eloRating');
-    res.json(user);
+    const profile = await User.findById(req.user.id).select('username eloRating solvedProblems').lean();
+    if (!profile) return res.status(404).json({ message: 'User unavailable.' });
+    res.json({ ...profile, ...(await statsFor(profile._id)) });
   } catch (error) {
-    console.error("Error fetching user stats:", error);
-    res.status(500).json({ error: "Failed to fetch user stats" });
+    next(error);
   }
 });
 

@@ -1,46 +1,32 @@
-// frontend/src/context/AuthContext.jsx
-import React, { createContext, useState, useContext, useEffect } from 'react';
-import axios from 'axios';
+import { useEffect, useState } from 'react';
+import { AuthContext } from './contexts';
+import { readUser } from '../utils/api';
 
-const AuthContext = createContext();
+export function AuthProvider({ children }) {
+  const [user, setUser] = useState(readUser);
+  useEffect(() => {
+    const refresh = (event) => {
+      if (event.key === 'user' && user?.token !== readUser()?.token) window.location.replace('/');
+    };
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, [user?.token]);
 
-export const AuthProvider = ({ children }) => {
-  const [user, setUser] = useState(() => {
-    const savedUser = localStorage.getItem('user');
-    return savedUser ? JSON.parse(savedUser) : null;
-  });
-
-  const login = (userData) => {
-    setUser(userData);
-    localStorage.setItem('user', JSON.stringify(userData));
-    if (userData.token) {
-      localStorage.setItem('token', userData.token);
-    }
+  const login = (data) => {
+    localStorage.removeItem('token');
+    localStorage.setItem('user', JSON.stringify(data));
+    setUser(data);
   };
-
-  const updateUserElo = (newElo) => {
-    setUser((prevUser) => {
-      if (!prevUser) return null;
-      const updatedUser = { ...prevUser, eloRating: newElo };
-      localStorage.setItem('user', JSON.stringify(updatedUser));
-      return updatedUser;
-    });
+  const updateUserElo = (eloRating) => {
+    if (user && user.eloRating !== eloRating) login({ ...user, eloRating });
   };
-
   const logout = () => {
-    setUser(null);
     localStorage.removeItem('user');
     localStorage.removeItem('token');
-    
-    // Optional: Force reload to clear any residual socket connections
-    window.location.href = '/'; 
+    setUser(null);
+    window.location.replace('/');
   };
-
   return (
-    <AuthContext.Provider value={{ user, login, logout, updateUserElo }}>
-      {children}
-    </AuthContext.Provider>
+    <AuthContext.Provider value={{ user, login, logout, updateUserElo }}>{children}</AuthContext.Provider>
   );
-};
-
-export const useAuth = () => useContext(AuthContext);
+}

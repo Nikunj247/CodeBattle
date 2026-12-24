@@ -1,28 +1,28 @@
-import React, { useEffect, useState, useRef, useCallback } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Timer, CheckCircle2, MessageSquareWarning, GripVertical, GripHorizontal, Send, Flame, Shield, Zap, Target, Crown, Star, Diamond, Swords, Trophy } from 'lucide-react'; 
+import { Timer, CheckCircle2, MessageSquareWarning, GripVertical, GripHorizontal, Send, Flame, Shield, Zap, Target, Crown, Star, Diamond, Swords, Trophy } from 'lucide-react';
 import { useTimer } from '../hooks/useTimer';
 import CodeEditor from '../components/CodeEditor';
-import Editor from '@monaco-editor/react'; // === NEW: For the read-only reviewer ===
-import { useSocket } from '../context/SocketContext';
-import { useAuth } from '../context/AuthContext';
+import Editor from '../components/Editor';
+import { useSocket, useAuth } from '../context/contexts';
+
 import api from '../utils/api';
-import { getRankInfo, BADGE_DEFINITIONS } from '../utils/constants'; 
+import { getRankInfo, BADGE_DEFINITIONS } from '../utils/constants';
 
 const IconMap = { Flame, Shield, Zap, Target, Crown, Star, Diamond, Swords, Trophy };
 
 // === UPDATED: Receives onReview function ===
 const MatchResultModal = ({ matchResult, liveElo, navigate, onReview }) => {
   const oldElo = liveElo;
-  const newElo = matchResult.status === 'win' 
-    ? oldElo + matchResult.points 
-    : matchResult.status === 'loss' 
-      ? oldElo - matchResult.points 
-      : oldElo; 
-  
+  const newElo = matchResult.status === 'win'
+    ? oldElo + matchResult.points
+    : matchResult.status === 'loss'
+      ? oldElo - matchResult.points
+      : oldElo;
+
   const rank = getRankInfo(newElo);
   const rankRange = rank.max === Infinity ? 100 : (rank.max - rank.min + 1);
-  
+
   const currentProgress = newElo - rank.min;
   const targetPercent = Math.max(0, Math.min(100, (currentProgress / rankRange) * 100));
 
@@ -36,127 +36,92 @@ const MatchResultModal = ({ matchResult, liveElo, navigate, onReview }) => {
 
   const newlyUnlocked = matchResult.newlyUnlockedBadges || [];
 
-  const slideAudioRef = useRef(null);
-  const badgeAudioRef = useRef(null);
-
-  if (!slideAudioRef.current) {
-    slideAudioRef.current = new Audio('/sounds/slide.mp3');
-    slideAudioRef.current.preload = 'auto'; 
-  }
-  if (!badgeAudioRef.current) {
-    badgeAudioRef.current = new Audio('/sounds/coin-flip.mp3');
-    badgeAudioRef.current.preload = 'auto';
-  }
-
-  // === GHOST TAB & UNDO/REDO PREVENTION ===
   useEffect(() => {
-    let isMounted = true;
-
-    const validateRoomStatus = async () => {
-      try {
-        const response = await api.get(`/matches/${roomId}`);
-        const match = response.data;
-        
-        if (isMounted) {
-          // If the user navigates back to a dead room, immediately bounce them
-          if (match.status === 'completed' || match.status === 'abandoned' || match.status === 'forfeited') {
-            navigate('/dashboard', { replace: true });
-          }
-        }
-      } catch (error) {
-        // If the API throws a 404 (room doesn't exist), bounce them
-        console.error("Room validation error:", error);
-        if (isMounted) navigate('/dashboard', { replace: true });
-      }
-    };
-
-    validateRoomStatus();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [roomId, navigate]);
-
-  useEffect(() => {
-    slideAudioRef.current.load();
-    badgeAudioRef.current.load();
-
+    const slide = new Audio('/sounds/slide.mp3');
+    const badge = new Audio('/sounds/coin-flip.mp3');
+    let interval, badgeDelay;
     if (matchResult.status === 'draw') return;
 
-    slideAudioRef.current.volume = 0.5;
-    slideAudioRef.current.loop = true;
-    badgeAudioRef.current.volume = 1.0;
+    slide.volume = 0.5;
+    slide.loop = true;
+    badge.volume = 1.0;
 
     const barTimer = setTimeout(() => {
       setBarWidth(targetPercent);
-      slideAudioRef.current.currentTime = 0; 
-      const playPromise = slideAudioRef.current.play();
-      if (playPromise !== undefined) playPromise.catch(err => {});
+      slide.currentTime = 0;
+      const playPromise = slide.play();
+      if (playPromise !== undefined) playPromise.catch(() => {});
     }, 500);
 
     const tickerDelay = setTimeout(() => {
-      const duration = 2000; 
-      const frames = 120;   
+      const duration = 2000;
+      const frames = 120;
       const step = (newElo - oldElo) / frames;
       let current = oldElo;
       let frame = 0;
 
-      const interval = setInterval(() => {
+      interval = setInterval(() => {
         frame++;
         current += step;
         setDisplayElo(Math.round(current));
-        
+
         if (frame >= frames) {
           clearInterval(interval);
           setDisplayElo(newElo);
-          slideAudioRef.current.pause(); 
+          slide.pause();
         }
       }, duration / frames);
-      
-      return () => clearInterval(interval);
+
+
     }, 500);
 
     if (newlyUnlocked.length > 0) {
       const badgeTimer = setTimeout(() => {
         setShowBadge(true);
-        const badgePromise = badgeAudioRef.current.play();
-        if (badgePromise !== undefined) badgePromise.catch(err => {});
-      }, 4000); 
-      
+        const badgePromise = badge.play();
+        if (badgePromise !== undefined) badgePromise.catch(() => {});
+      }, 4000);
+
       const rotationInterval = setInterval(() => {
         setShowBadge(false);
-        setTimeout(() => {
+        badgeDelay = setTimeout(() => {
           setActiveBadgeIndex((prev) => (prev + 1) % newlyUnlocked.length);
           setShowBadge(true);
-          const replayPromise = badgeAudioRef.current.play();
-          if (replayPromise !== undefined) replayPromise.catch(e => {}); 
-        }, 400); 
-      }, 9000); 
+          const replayPromise = badge.play();
+          if (replayPromise !== undefined) replayPromise.catch(() => {});
+        }, 400);
+      }, 9000);
 
       return () => {
         clearTimeout(barTimer);
         clearTimeout(tickerDelay);
+        clearInterval(interval);
+        clearTimeout(badgeDelay);
+        badge.pause();
         clearTimeout(badgeTimer);
         clearInterval(rotationInterval);
-        slideAudioRef.current.pause();
+        slide.pause();
       };
     }
 
     return () => {
       clearTimeout(barTimer);
       clearTimeout(tickerDelay);
-      slideAudioRef.current.pause();
+      clearInterval(interval);
+      clearTimeout(badgeDelay);
+      badge.pause();
+      slide.pause();
     };
   }, [oldElo, newElo, targetPercent, newlyUnlocked.length, matchResult.status]);
 
   const currentBadgeData = BADGE_DEFINITIONS.find(b => b.id === newlyUnlocked[activeBadgeIndex]);
   const BadgeIcon = currentBadgeData ? IconMap[currentBadgeData.iconName] : null;
-  
+
   const auraGlow = matchResult.status === 'draw' ? 'from-neutral-800/20' : matchResult.status === 'win' ? 'from-emerald-900/20' : 'from-rose-900/20';
-  const titleColor = matchResult.status === 'draw' 
-    ? 'text-neutral-300 drop-shadow-sm' 
-    : matchResult.status === 'win' 
-      ? 'text-emerald-400 drop-shadow-[0_0_15px_rgba(16,185,129,0.3)]' 
+  const titleColor = matchResult.status === 'draw'
+    ? 'text-neutral-300 drop-shadow-sm'
+    : matchResult.status === 'win'
+      ? 'text-emerald-400 drop-shadow-[0_0_15px_rgba(16,185,129,0.3)]'
       : 'text-rose-500 drop-shadow-[0_0_15px_rgba(244,63,94,0.3)]';
 
   const titleText = matchResult.status === 'draw' ? 'Stalemate' : matchResult.status === 'win' ? 'Victory' : 'Defeat';
@@ -169,7 +134,7 @@ const MatchResultModal = ({ matchResult, liveElo, navigate, onReview }) => {
   }
 
   return (
-    <div className={`absolute inset-0 z-50 flex flex-col items-center justify-center bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] ${auraGlow} via-[#050505]/95 to-black/95 backdrop-blur-md overflow-hidden font-sans`}>
+    <div className={`absolute inset-0 z-[60] flex flex-col items-center justify-center bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] ${auraGlow} via-[#050505]/95 to-black/95 backdrop-blur-md overflow-y-auto font-sans`}>
       <style>
         {`
           @keyframes coinFlipJam {
@@ -182,7 +147,7 @@ const MatchResultModal = ({ matchResult, liveElo, navigate, onReview }) => {
 
       <div className="relative flex items-center justify-center max-w-md w-full animate-in zoom-in duration-500">
         <div className={`relative p-10 rounded-3xl border border-white/10 text-center w-full bg-[#0a0a0a]/80 backdrop-blur-xl shadow-2xl z-20`}>
-          
+
           <h2 className={`text-4xl font-bold mb-2 uppercase tracking-widest ${titleColor}`}>{titleText}</h2>
           <p className="text-neutral-400 font-mono text-sm mb-8 tracking-wide">{subtitleText}</p>
 
@@ -200,8 +165,8 @@ const MatchResultModal = ({ matchResult, liveElo, navigate, onReview }) => {
               <span className="text-neutral-400"><span className="text-amber-500 text-sm mr-1">{displayElo}</span> / {rank.max === Infinity ? 'MAX' : rank.max}</span>
             </div>
             <div className="h-3 w-full bg-[#050505] rounded-full overflow-hidden border border-white/5 shadow-inner relative">
-              <div 
-                className="h-full rounded-full ease-out bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-300 shadow-[0_0_15px_rgba(245,158,11,0.5)] relative" 
+              <div
+                className="h-full rounded-full ease-out bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-300 shadow-[0_0_15px_rgba(245,158,11,0.5)] relative"
                 style={{ width: `${barWidth}%`, transitionProperty: 'width', transitionDuration: matchResult.status === 'draw' ? '0s' : '2s' }}
               >
                 <div className="absolute top-0 left-0 right-0 h-[1px] bg-white/40 rounded-t-full"></div>
@@ -222,7 +187,7 @@ const MatchResultModal = ({ matchResult, liveElo, navigate, onReview }) => {
         </div>
 
         {showBadge && currentBadgeData && BadgeIcon && matchResult.status === 'win' && (
-          <div 
+          <div
             className="absolute top-1/2 -right-4 md:-right-36 bg-[#0a0a0a] border border-amber-500/50 rounded-2xl px-5 py-6 shadow-[0_0_40px_rgba(245,158,11,0.3)] flex flex-col items-center justify-center space-y-4 z-10 w-36"
             style={{ animation: 'coinFlipJam 0.8s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards', transformStyle: 'preserve-3d' }}
           >
@@ -241,37 +206,37 @@ const MatchResultModal = ({ matchResult, liveElo, navigate, onReview }) => {
 };
 
 export default function RankedArena() {
-  const { roomId } = useParams(); 
+  const { roomId } = useParams();
   const navigate = useNavigate();
   const socket = useSocket();
-  const auth = useAuth() || {}; 
+  const auth = useAuth() || {};
   const user = auth.user;
   const updateUserElo = auth.updateUserElo;
 
   const [liveElo, setLiveElo] = useState(user?.eloRating || 1000);
-  const { formattedTime, startSyncTimer, stopTimer } = useTimer(1800); 
-  
-  const [matchResult, setMatchResult] = useState(null); 
+  const { formattedTime, startSyncTimer, stopTimer } = useTimer(1800);
+
+  const [matchResult, setMatchResult] = useState(null);
   const [showForfeitWarning, setShowForfeitWarning] = useState(false);
-  const [completedProblems, setCompletedProblems] = useState([]); 
-  
-  const [battleLogs, setBattleLogs] = useState([]); 
+  const [completedProblems, setCompletedProblems] = useState([]);
+
+  const [battleLogs, setBattleLogs] = useState([]);
   const [chatInput, setChatInput] = useState('');
 
   const [problems, setProblems] = useState([]);
   const [activeProblem, setActiveProblem] = useState(null);
 
-  // === NEW: Review Mode States ===
+
   const [showReviewMode, setShowReviewMode] = useState(false);
 
   const arenaRef = useRef(null);
-  const commsEndRef = useRef(null); 
+  const commsEndRef = useRef(null);
   const matchActiveRef = useRef(!matchResult);
-  const timeoutFiredRef = useRef(false);
-  
-  const [leftWidth, setLeftWidth] = useState(40); 
-  const [leftTopHeight, setLeftTopHeight] = useState(65); 
-  const [draggingResizer, setDraggingResizer] = useState(null); 
+  const [isPrivate, setIsPrivate] = useState(false);
+
+  const [leftWidth, setLeftWidth] = useState(40);
+  const [leftTopHeight, setLeftTopHeight] = useState(65);
+  const [draggingResizer, setDraggingResizer] = useState(null);
 
   useEffect(() => {
     matchActiveRef.current = !matchResult;
@@ -286,60 +251,62 @@ export default function RankedArena() {
             setLiveElo(res.data.eloRating);
           }
         })
-        .catch(err => console.error("Failed to fetch live Elo:", err));
+        .catch(() => console.warn('Rating unavailable'));
     }
     return () => { isMounted = false; };
-  }, [user?._id]); 
-
-  useEffect(() => {
-    if (formattedTime === '00:00' && !matchResult && socket && !timeoutFiredRef.current) {
-      timeoutFiredRef.current = true;
-      socket.emit('match_timeout', { roomId });
-    }
-  }, [formattedTime, matchResult, socket, roomId]);
+  }, [user?._id]);
 
   useEffect(() => {
     if (!socket || matchResult) return;
 
-    socket.emit('join_room', roomId);
+    const join = () => socket.emit('join_room', roomId);
+    const leave = () => navigate('/dashboard', { replace: true });
+    let mounted = true;
 
     const handleMatchState = async (serverState) => {
       const { problemIds, startTime, duration } = serverState;
-      if (startSyncTimer) startSyncTimer(parseInt(startTime), parseInt(duration)); 
+      if (startSyncTimer) startSyncTimer(parseInt(startTime), parseInt(duration));
 
       try {
-        const response = await api.get('/problems');
+        const response = await api.get('/problems', { params: { ids: problemIds.join(',') } });
+        if (!mounted) return;
+        setCompletedProblems(serverState.solved);
+        setIsPrivate(serverState.isPrivate);
         const matchProbs = problemIds.map(id => response.data.find(p => p._id === id)).filter(Boolean);
         setProblems(matchProbs);
-        setActiveProblem(matchProbs[0]);
-      } catch (error) {
-        console.error("Failed to fetch secure match problems:", error);
+        setActiveProblem(prev => matchProbs.find(p => p._id === prev?._id) || matchProbs[0]);
+       } catch {
+        if (mounted) setBattleLogs(prev => [...prev, { id: Date.now(), type: 'danger', message: 'Problems unavailable. Refresh to retry.' }]);
       }
     };
 
     socket.on('match_state', handleMatchState);
-    socket.on('match_error', (msg) => { alert(msg); navigate('/dashboard', { replace: true }); });
+    socket.on('match_error', leave);
+    socket.on('connect', join);
+    if (socket.connected) join();
 
     return () => {
       socket.off('match_state', handleMatchState);
-      socket.off('match_error');
+      mounted = false;
+      socket.off('match_error', leave);
+      socket.off('connect', join);
     };
-  }, [socket, roomId, startSyncTimer, navigate, matchResult]); 
+  }, [socket, roomId, startSyncTimer, navigate, matchResult]);
 
   useEffect(() => {
     if (!socket) return;
-    
+
     // === UPDATED: Captures the 'codes' payload from the server ===
     const handleGameOver = ({ winnerId, winnerGain, loserLoss, isForfeit, isDraw, reason, newlyUnlockedBadges = [], codes }) => {
       stopTimer();
-      let finalElo; 
-      
+      let finalElo;
+
       if (isDraw) {
         setMatchResult({ status: 'draw', points: 0, reason, newlyUnlockedBadges: [], codes });
         finalElo = liveElo;
       } else if (winnerId === socket.id) {
         const winnerReason = reason ? reason.replace('They', 'You') : '';
-        setMatchResult({ status: 'win', points: winnerGain, isForfeit, reason: winnerReason, newlyUnlockedBadges, codes }); 
+        setMatchResult({ status: 'win', points: winnerGain, isForfeit, reason: winnerReason, newlyUnlockedBadges, codes });
         finalElo = liveElo + winnerGain;
       } else {
         setMatchResult({ status: 'loss', points: Math.abs(loserLoss), isForfeit, reason, newlyUnlockedBadges: [], codes });
@@ -361,7 +328,7 @@ export default function RankedArena() {
     socket.on('game_over', handleGameOver);
     socket.on('battle_alert', handleBattleAlert);
     socket.on('receive_chat', handleReceiveChat);
-    
+
     return () => {
       socket.off('game_over', handleGameOver);
       socket.off('battle_alert', handleBattleAlert);
@@ -377,11 +344,11 @@ export default function RankedArena() {
       if (matchResult) return;
 
       const targetLink = e.target.closest('a') || e.target.closest('button');
-      
+
       if (targetLink) {
         // Identify if the click came from the header navbar or the logout trigger
         const isNavbarClick = targetLink.closest('nav') || targetLink.classList.contains('logout-btn');
-        
+
         if (isNavbarClick) {
           e.preventDefault();
           e.stopPropagation(); // Stops React Router from seeing the click event
@@ -411,28 +378,9 @@ export default function RankedArena() {
     };
   }, [matchResult]);
 
-  // === NEW: Syncs code to server when they hit run ===
-  const handleSyncCode = (code, pId) => {
-    if (socket && roomId) {
-      socket.emit('sync_code', { roomId, problemId: pId, code });
-    }
-  };
 
-  const handleSuccessfulSubmission = (resolvedId) => {
-    if (completedProblems.includes(resolvedId)) return;
-    const newCompletedList = [...completedProblems, resolvedId];
-    setCompletedProblems(newCompletedList);
-
-    if (socket) {
-      if (newCompletedList.length === problems.length) {
-        socket.emit('match_won', { roomId });
-      } else {
-        const solvedProblemInfo = problems.find(p => p._id === resolvedId);
-        socket.emit('problem_solved', { roomId, problemTitle: solvedProblemInfo?.title });
-        const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        setBattleLogs(prev => [...prev, { id: Date.now(), time: timeStr, message: `System Secured: "${solvedProblemInfo?.title}"`, type: 'success' }]);
-      }
-    }
+  const handleSuccessfulSubmission = id => {
+    setCompletedProblems(prev => prev.includes(id) ? prev : [...prev, id]);
   };
 
   const handleForfeit = (e) => {
@@ -467,13 +415,13 @@ export default function RankedArena() {
     }
   }, [draggingResizer]);
   useEffect(() => {
-    if (draggingResizer) { document.addEventListener('mousemove', handleMouseMove); document.addEventListener('mouseup', handleMouseUp); } 
+    if (draggingResizer) { document.addEventListener('mousemove', handleMouseMove); document.addEventListener('mouseup', handleMouseUp); }
     else { document.removeEventListener('mousemove', handleMouseMove); document.removeEventListener('mouseup', handleMouseUp); }
     return () => { document.removeEventListener('mousemove', handleMouseMove); document.removeEventListener('mouseup', handleMouseUp); };
   }, [draggingResizer, handleMouseMove, handleMouseUp]);
 
 
-  // === NEW: FULL SCREEN CODE REVIEWER ===
+
   if (showReviewMode && matchResult) {
     const opponentSocketId = Object.keys(matchResult.codes || {}).find(id => id !== socket.id);
     const myCode = matchResult.codes?.[socket.id]?.[activeProblem?._id] || '// No code submitted or synchronized.';
@@ -481,7 +429,7 @@ export default function RankedArena() {
 
     return (
       <div className="fixed inset-0 z-[100] bg-[#050505] flex flex-col font-sans">
-        <div className="h-14 flex items-center justify-between px-6 bg-[#0a0a0a] border-b border-white/5">
+        <div className="min-h-14 flex flex-wrap items-center gap-2 justify-between p-3 bg-[#0a0a0a] border-b border-white/5">
           <div className="flex items-center space-x-6">
             <h2 className="text-white font-bold uppercase tracking-widest text-sm">Post-Match Analysis</h2>
             <div className="flex space-x-2 border-l border-white/10 pl-6">
@@ -496,12 +444,12 @@ export default function RankedArena() {
             Exit to Dashboard
           </button>
         </div>
-        <div className="flex-1 flex overflow-hidden">
-           <div className="flex-1 border-r border-white/5 flex flex-col relative bg-[#0a0a0a]">
+        <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
+           <div className="min-h-0 min-w-0 flex-1 border-r border-white/5 flex flex-col relative bg-[#0a0a0a]">
               <div className="absolute top-4 right-4 z-10 px-4 py-1.5 bg-emerald-500/10 border border-emerald-500/30 text-emerald-500 text-[10px] font-mono font-bold uppercase tracking-widest rounded-md shadow-lg backdrop-blur-sm">Your Solution</div>
               <Editor height="100%" theme="vs-dark" language="cpp" value={myCode} options={{ readOnly: true, minimap: { enabled: false }, fontSize: 14, fontFamily: 'JetBrains Mono, monospace', padding: { top: 24 } }} />
            </div>
-           <div className="flex-1 flex flex-col relative bg-[#0a0a0a]">
+           <div className="min-h-0 min-w-0 flex-1 flex flex-col relative bg-[#0a0a0a]">
               <div className="absolute top-4 right-4 z-10 px-4 py-1.5 bg-rose-500/10 border border-rose-500/30 text-rose-500 text-[10px] font-mono font-bold uppercase tracking-widest rounded-md shadow-lg backdrop-blur-sm">Opponent's Solution</div>
               <Editor height="100%" theme="vs-dark" language="cpp" value={opponentCode} options={{ readOnly: true, minimap: { enabled: false }, fontSize: 14, fontFamily: 'JetBrains Mono, monospace', padding: { top: 24 } }} />
            </div>
@@ -511,8 +459,8 @@ export default function RankedArena() {
   }
 
   return (
-    <div className="flex flex-col h-[calc(100vh-73px)] bg-[#050505] text-neutral-200 overflow-hidden relative font-sans selection:bg-amber-500/30">
-      
+    <div className="match-view flex flex-col h-[calc(100vh-73px)] bg-[#050505] text-neutral-200 overflow-hidden relative font-sans selection:bg-amber-500/30">
+
       {/* Updated to pass down onReview */}
       {matchResult && !showReviewMode && <MatchResultModal matchResult={matchResult} liveElo={liveElo} navigate={navigate} onReview={() => setShowReviewMode(true)} />}
 
@@ -522,7 +470,7 @@ export default function RankedArena() {
             <h2 className="text-3xl font-bold mb-4 uppercase tracking-widest text-rose-500">Abandon Match?</h2>
             <div className="bg-[#111] border border-white/5 p-5 rounded-2xl mb-8">
               <p className="text-rose-500 font-mono font-bold text-xs mb-2 uppercase tracking-widest">⚠️ Extreme Warning ⚠️</p>
-              <p className="text-neutral-400 text-sm leading-relaxed tracking-wide">Forfeiting will immediately drop your Elo rating and award the victory to your opponent.</p>
+              <p className="text-neutral-400 text-sm leading-relaxed tracking-wide">{isPrivate ? 'You will concede this unranked duel.' : 'Your opponent will win and your rating will decrease.'}</p>
             </div>
             <div className="flex space-x-4">
               <button onClick={(e) => { e.preventDefault(); e.stopPropagation(); setShowForfeitWarning(false); }} className="flex-1 py-4 bg-[#111] hover:bg-white/5 border border-white/5 text-white font-bold uppercase tracking-widest text-xs rounded-xl transition-colors">Return</button>
@@ -533,28 +481,28 @@ export default function RankedArena() {
       )}
 
       {/* Arena Header */}
-      <div className="flex items-center justify-between px-6 py-4 bg-[#0a0a0a] border-b border-white/5 shrink-0 z-10 shadow-md">
-        <div className="flex items-center space-x-5">
+      <div className="flex items-center justify-between px-2 sm:px-6 py-4 bg-[#0a0a0a] border-b border-white/5 shrink-0 z-10 shadow-md">
+        <div className="flex items-center gap-2 sm:gap-5">
           <div className="relative flex items-center bg-[#111] border border-white/5 rounded-xl p-1 shadow-inner">
             <div className="flex items-center space-x-2 font-bold px-4 py-2 rounded-lg text-amber-500 cursor-default">
               <Timer size={18} className="animate-pulse text-rose-500" strokeWidth={2} />
               <span className="font-mono text-xl tracking-wider drop-shadow-sm">{formattedTime}</span>
             </div>
           </div>
-          <div className="flex items-center space-x-5 hidden md:flex">
-            <span className="text-neutral-500 text-xs font-mono font-bold uppercase tracking-widest border-l border-white/10 pl-5">Ranked Match • Room {roomId}</span>
+          <div className="flex items-center gap-2">
+            <span className="text-neutral-500 text-xs font-mono font-bold uppercase tracking-widest border-l border-white/10 pl-2">{isPrivate ? 'Private duel' : 'Ranked match'}</span>
             <button onClick={() => setShowForfeitWarning(true)} className="px-3 py-1.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 border border-rose-500/20 rounded-md text-[10px] font-mono font-bold uppercase tracking-widest transition-colors">Forfeit</button>
           </div>
         </div>
       </div>
 
-      <div className="flex flex-1 overflow-hidden" ref={arenaRef}>
-        
+      <div className="arena-panes flex flex-1 overflow-hidden" ref={arenaRef}>
+
         {/* === LEFT PANE === */}
         <div style={{ width: `${leftWidth}%` }} className="flex flex-col bg-[#050505] shrink-0 h-full relative">
-          
+
           <div style={{ height: `${leftTopHeight}%` }} className="overflow-y-auto p-8 custom-scrollbar flex flex-col shrink-0 relative z-10">
-            {problems.length > 1 && ( 
+            {problems.length > 1 && (
               <div className="flex space-x-3 mb-8 pb-5 border-b border-white/5 shrink-0">
                 {problems.map((pInfo, idx) => {
                   const isSolved = completedProblems.includes(pInfo._id);
@@ -562,10 +510,10 @@ export default function RankedArena() {
                     <button
                       key={pInfo._id} onClick={() => setActiveProblem(pInfo)}
                       className={`flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs font-bold uppercase tracking-widest transition-all duration-300 ${
-                        activeProblem?._id === pInfo._id 
-                          ? 'bg-amber-500 text-black shadow-[0_0_15px_rgba(245,158,11,0.3)]' 
-                          : isSolved 
-                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' 
+                        activeProblem?._id === pInfo._id
+                          ? 'bg-amber-500 text-black shadow-[0_0_15px_rgba(245,158,11,0.3)]'
+                          : isSolved
+                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
                             : 'bg-[#111] text-neutral-400 hover:text-white border border-white/5 hover:border-white/10'
                       }`}
                     >
@@ -579,24 +527,24 @@ export default function RankedArena() {
 
             {activeProblem ? (
               <div className="flex-1 pb-4">
-                <div className="flex items-center space-x-4 mb-6">
+                <div className="flex flex-wrap items-center gap-3 mb-6">
                   <h1 className="text-3xl font-bold text-white tracking-wide">{activeProblem.title}</h1>
                   <span className={`px-3 py-1 rounded-md border text-[10px] font-mono font-bold tracking-widest uppercase ${
-                    activeProblem.difficulty === 'Easy' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 
-                    activeProblem.difficulty === 'Medium' ? 'bg-amber-500/10 text-amber-500 border-amber-500/20' : 
+                    activeProblem.difficulty === 'Easy' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' :
+                    activeProblem.difficulty === 'Medium' ? 'bg-amber-500/10 text-amber-500 border-amber-500/20' :
                     'bg-rose-500/10 text-rose-500 border-rose-500/20'
                   }`}>
                     {activeProblem.difficulty}
                   </span>
                 </div>
-                <div className="prose prose-invert max-w-none text-neutral-300 font-sans leading-relaxed whitespace-pre-wrap">
+                <div className="prose prose-invert max-w-none text-neutral-300 font-sans leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
                   {activeProblem.description}
                 </div>
               </div>
             ) : null}
           </div>
 
-          <div 
+          <div
             onMouseDown={(e) => startDrag(e, 'left-vertical')}
             className={`h-2 z-20 cursor-row-resize flex flex-col items-center justify-center shrink-0 border-y border-white/5 transition-colors duration-300 group ${draggingResizer === 'left-vertical' ? 'bg-amber-500/20 border-amber-500/50' : 'bg-[#050505] hover:bg-amber-500/10'}`}
           >
@@ -610,7 +558,7 @@ export default function RankedArena() {
               <MessageSquareWarning size={14} className="text-amber-500" strokeWidth={2} />
               <span>Battle Comms</span>
             </div>
-            
+
             <div className="flex-1 p-5 overflow-y-auto custom-scrollbar">
               {battleLogs.length === 0 ? (
                 <div className="text-neutral-600 font-mono text-[13px] h-full flex items-center justify-center">Waiting for output...</div>
@@ -641,9 +589,9 @@ export default function RankedArena() {
               )}
             </div>
 
-            <form onSubmit={(e) => { e.preventDefault(); if (chatInput.trim() && socket) { socket.emit('send_chat', { roomId, message: chatInput, senderName: user?.username || 'Player' }); setBattleLogs(prev => [...prev, { id: Date.now(), time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }), message: chatInput, senderName: 'You', type: 'chat-self' }]); setChatInput(''); } }} className="p-4 bg-[#0a0a0a] border-t border-white/5 flex items-center gap-3 shrink-0">
-              <input type="text" value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="Transmit message..." className="flex-1 bg-[#111] border border-white/5 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-amber-500/50 transition-colors placeholder:text-neutral-600" />
-              <button type="submit" disabled={!chatInput.trim()} className="p-3 bg-amber-500 text-black rounded-xl hover:bg-amber-400 transition-all duration-300 disabled:opacity-30 disabled:hover:bg-amber-500 shadow-[0_0_15px_rgba(245,158,11,0.2)]">
+            <form onSubmit={(e) => { e.preventDefault(); if (chatInput.trim() && socket) { socket.emit('send_chat', { roomId, message: chatInput }); setBattleLogs(prev => [...prev, { id: Date.now(), time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }), message: chatInput, senderName: 'You', type: 'chat-self' }]); setChatInput(''); } }} className="p-4 bg-[#0a0a0a] border-t border-white/5 flex items-center gap-3 shrink-0">
+              <input type="text" aria-label="Chat message" maxLength={500} value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="Transmit message..." className="flex-1 bg-[#111] border border-white/5 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-amber-500/50 transition-colors placeholder:text-neutral-600" />
+              <button type="submit" aria-label="Send message" disabled={!chatInput.trim()} className="p-3 bg-amber-500 text-black rounded-xl hover:bg-amber-400 transition-all duration-300 disabled:opacity-30 disabled:hover:bg-amber-500 shadow-[0_0_15px_rgba(245,158,11,0.2)]">
                 <Send size={18} strokeWidth={2.5} />
               </button>
             </form>
@@ -651,7 +599,7 @@ export default function RankedArena() {
         </div>
 
         {/* === MAIN LEFT/RIGHT SPLITTER === */}
-        <div 
+        <div
           onMouseDown={(e) => startDrag(e, 'horizontal')}
           className={`w-2 z-20 cursor-col-resize flex flex-col items-center justify-center shrink-0 border-x border-white/5 transition-colors duration-300 group ${draggingResizer === 'horizontal' ? 'bg-amber-500/20 border-amber-500/50' : 'bg-[#050505] hover:bg-amber-500/10'}`}
         >
@@ -660,13 +608,13 @@ export default function RankedArena() {
 
         {/* === RIGHT PANE (EDITOR) === */}
         <div style={{ width: `${100 - leftWidth}%` }} className="flex flex-col shrink-0 relative bg-[#0a0a0a]">
-          {problems.length > 0 ? ( 
+          {problems.length > 0 ? (
             problems.map((pInfo) => {
               const isActive = activeProblem?._id === pInfo._id;
               return (
                 <div key={pInfo._id} className={`absolute inset-0 flex flex-col transition-opacity duration-300 ${isActive ? 'z-10 opacity-100 pointer-events-auto' : 'z-0 opacity-0 pointer-events-none'}`}>
                   {/* === UPDATED: Passed onSyncCode so the backend grabs it === */}
-                  <CodeEditor problemId={pInfo._id} starterCode={pInfo?.starterCode} onSuccess={() => handleSuccessfulSubmission(pInfo._id)} onSyncCode={handleSyncCode} />
+                  <CodeEditor problemId={pInfo._id} starterCode={pInfo?.starterCode} onSuccess={() => handleSuccessfulSubmission(pInfo._id)} userId={user._id} roomId={roomId} mode={isPrivate ? "private" : "ranked"} />
                 </div>
               );
             })

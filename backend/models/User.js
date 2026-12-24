@@ -14,6 +14,7 @@ const userSchema = new mongoose.Schema({
     lowercase: true
   },
   password: {
+    select: false,
     type: String,
     required: true
   },
@@ -34,10 +35,12 @@ const userSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
-  solvedProblems: [{ 
-    type: mongoose.Schema.Types.ObjectId, 
-    ref: 'Problem' 
+  solvedProblems: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Problem'
   }]
 }, { timestamps: true }); // Automatically adds createdAt and updatedAt dates
+
+userSchema.index({ eloRating: -1, _id: 1 });
 
 export default mongoose.model('User', userSchema);

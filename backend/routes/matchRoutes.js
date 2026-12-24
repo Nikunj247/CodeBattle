@@ -1,45 +1,31 @@
 import express from 'express';
 import Match from '../models/Match.js';
 import User from '../models/User.js';
-import { protect } from '../middleware/auth.js';
+import { protect, ownerOnly } from '../middleware/auth.js';
 
 const router = express.Router();
+router.use('/:userId', protect, ownerOnly);
 
-// GET an array of problem IDs that a specific user has successfully solved (won)
-router.get('/:userId/solved', protect, async (req, res) => {
+router.get('/:userId/solved', async (req, res, next) => {
   try {
-    const { userId } = req.params;
-    
-    // Find all matches where this user is the winner
-    const wonMatches = await Match.find({ winner: userId }).select('problems');
-    
-    // Flatten the arrays and remove duplicates to get a clean list of IDs
-    const solvedProblemIds = [...new Set(wonMatches.flatMap(match => match.problems.map(id => id.toString())))];
-    
-    res.json(solvedProblemIds);
+    const user = await User.findById(req.user.id).select('solvedProblems').lean();
+    res.json(user?.solvedProblems ?? []);
   } catch (error) {
-    console.error("Error fetching solved problems:", error);
-    res.status(500).json({ error: "Failed to fetch solved problems" });
+    next(error);
   }
 });
 
-// GET all recent matches for a specific user
-router.get('/:userId', protect, async (req, res) => {
+router.get('/:userId', async (req, res, next) => {
   try {
-    const { userId } = req.params;
-
-    // Find all matches where this user was either the winner or the loser
-    const matches = await Match.find({ players: userId })
-      .populate('winner', 'username') // Pull in the username of the winner
-      .populate('loser', 'username')  // Pull in the username of the loser
-      .populate('problems', 'title')  // Pull in the titles of the problems solved
-      .sort({ createdAt: -1 })        // Sort by newest first
-      .limit(10);                     // Only grab the 10 most recent
-
-    res.json(matches);
+    const history = await Match.find({ players: req.user.id })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(10)
+      .populate('winner loser', 'username')
+      .populate('problems', 'title')
+      .lean();
+    res.json(history);
   } catch (error) {
-    console.error("Error fetching match history:", error);
-    res.status(500).json({ error: "Failed to fetch match history" });
+    next(error);
   }
 });
 

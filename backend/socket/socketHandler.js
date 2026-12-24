@@ -1,515 +1,310 @@
-import mongoose from 'mongoose';
+import { randomUUID, randomInt } from 'node:crypto';
 import xss from 'xss';
-import Problem from '../models/Problem.js';
-import User from '../models/User.js'; 
-import Match from '../models/Match.js'; 
+import User from '../models/User.js';
+import { authenticate } from '../middleware/auth.js';
+import { compatible, validPreferences, sampleProblems, timeoutWinner } from '../services/matching.js';
+import { recordRanked } from '../services/results.js';
 
-let queue = []; 
-const activeRooms = {}; 
-const privateDuels = {}; // === NEW: Stores waiting private duels ===
-const disconnectTimers = {}; 
-const chatRateLimits = {}; 
+const inviteCode = () =>
+  randomInt(36 ** 6)
+    .toString(36)
+    .padStart(6, '0')
+    .toUpperCase();
+const points = { Easy: 100, Medium: 300, Hard: 500 };
 
-const INITIAL_ELO_RANGE = 50;  
-const EXPANSION_PER_SECOND = 5; 
-const MAX_ELO_RANGE = 400;      
+export function handleSockets(io) {
+  const queue = new Map(),
+    invites = new Map(),
+    rooms = new Map();
+  // Reserve a player before asynchronous work so two tabs cannot start two games.
+  const busy = new Set();
+  const socketById = (id) => io.sockets.sockets.get(id);
+  const fail = (socket, message) => socket?.emit('match_error', message);
+  const active = (id) => [...rooms.values()].find((room) => room.players.some((p) => p.userId === id));
 
-let isMatchmakerRunning = false;
-
-const calculateEarnedBadges = (totalMatches, wins, currentStreak, currentElo) => {
-  const earned = [];
-  if (wins >= 1) earned.push('first_blood');
-  if (totalMatches >= 10) earned.push('veteran_1');
-  if (totalMatches >= 50) earned.push('veteran_2');
-  if (totalMatches >= 100) earned.push('veteran_3');
-  if (currentStreak >= 3) earned.push('streak_3');
-  if (currentStreak >= 5) earned.push('streak_5');
-  if (currentStreak >= 10) earned.push('streak_10');
-  if (currentStreak >= 20) earned.push('streak_20');
-  if (currentElo >= 1150) earned.push('elo_silver');
-  if (currentElo >= 1300) earned.push('elo_gold');
-  if (currentElo >= 1450) earned.push('elo_platinum');
-  if (currentElo >= 1600) earned.push('elo_diamond');
-  if (currentElo >= 1750) earned.push('elo_champion');
-  if (currentElo >= 2000) earned.push('elo_grand_champion');
-  return earned;
-};
-
-const recordMatchResults = async (winner, loser, roomId, io, options = {}) => {
-  const { isForfeit = false, isTimeoutWin = false, reason = null, isDraw = false } = options;
-  const room = activeRooms[roomId];
-  if (!room) return;
-
-  if (isDraw) {
-    io.to(roomId).emit('game_over', { 
-      isDraw: true, 
-      reason,
-      codes: { // === NEW: Send final code even on a draw ===
-        [room.player1.socketId]: room.player1.codes || {},
-        [room.player2.socketId]: room.player2.codes || {}
-      }
-    });
-    room.isFinished = true;
-    setTimeout(() => { delete activeRooms[roomId]; }, 10000); 
-    return;
+  async function finish(room, winner, details = {}) {
+    if (room.finishing || !rooms.has(room.id)) return;
+    room.finishing = true;
+    clearTimeout(room.deadline);
+    for (const player of room.players) clearTimeout(player.grace);
+    const loser = room.players.find((p) => p !== winner);
+    try {
+      const changes =
+        winner && !room.isPrivate ? await recordRanked(room, winner, loser) : { winnerGain: 0, loserLoss: 0 };
+      io.to(room.id).emit('game_over', {
+        ...details,
+        ...changes,
+        winnerId: winner?.socketId,
+        isDraw: !winner,
+        codes: Object.fromEntries(room.players.map((p) => [p.socketId, p.codes])),
+      });
+    } catch (error) {
+      console.error('Result persistence failed', error.name);
+      io.to(room.id).emit('match_error', 'Could not confirm the ranked result. Check your history.');
+    } finally {
+      io.in(room.id).socketsLeave(room.id);
+      rooms.delete(room.id);
+    }
   }
 
-  try {
-    const dbWinner = await User.findById(winner.userId);
-    const dbLoser = await User.findById(loser.userId);
-    if (!dbWinner || !dbLoser) return;
+  function expire(room) {
+    const winner = timeoutWinner(...room.players);
+    return finish(room, winner, {
+      isTimeoutWin: Boolean(winner),
+      reason: winner
+        ? 'Time expired. Highest score wins, then earliest last solve.'
+        : 'Time expired with equal scores and times.',
+    });
+  }
 
-    let winnerGain = 0;
-    let loserLoss = 0;
-    let newlyUnlockedBadges = [];
-
-    // === NEW: Only calculate Elo & Badges if it's a Ranked Match ===
-    if (!room.isPrivate) {
-      const expectedWinner = 1 / (1 + Math.pow(10, (dbLoser.eloRating - dbWinner.eloRating) / 400));
-      const expectedLoser = 1 / (1 + Math.pow(10, (dbWinner.eloRating - dbLoser.eloRating) / 400));
-      winnerGain = Math.max(1, Math.round(32 * (1 - expectedWinner)));
-      loserLoss = Math.min(-1, Math.round(32 * (0 - expectedLoser)));
-
-      try {
-        await User.findByIdAndUpdate(winner.userId, { $inc: { eloRating: winnerGain } });
-        await User.findByIdAndUpdate(loser.userId, { $inc: { eloRating: loserLoss } });
-        
-        await Match.create({
-          players: [winner.userId, loser.userId],
-          winner: winner.userId,
-          loser: loser.userId,
-          problems: room.problemIds,
-          eloChanges: { winnerGain, loserLoss }
+  async function start(a, b, isPrivate) {
+    const players = [a, b];
+    for (const p of players) busy.add(p.userId);
+    try {
+      const problems = await sampleProblems(a.topic === 'All' ? b.topic : a.topic, a.questionCount);
+      if (problems.length !== a.questionCount) {
+        for (const p of players)
+          fail(socketById(p.socketId), 'Not enough problems. Try another topic or format.');
+        return;
+      }
+      if (players.some((p) => !socketById(p.socketId))) {
+        for (const p of players) fail(socketById(p.socketId), 'Opponent disconnected. Please try again.');
+        return;
+      }
+      const id = randomUUID(),
+        duration = a.questionCount * 1800;
+      const room = {
+        id,
+        duration,
+        startTime: Date.now(),
+        isPrivate,
+        problems,
+        problemIds: problems.map((p) => String(p._id)),
+        players: players.map((p) => ({ ...p, solved: new Set(), score: 0, lastSolveTime: 0, codes: {} })),
+      };
+      rooms.set(id, room);
+      room.deadline = setTimeout(() => expire(room), duration * 1000);
+      for (const p of players) {
+        const socket = socketById(p.socketId);
+        socket.join(id);
+        socket.emit('match_found', {
+          roomId: id,
+          problemIds: room.problemIds,
+          startTime: room.startTime,
+          duration,
         });
-      } catch (dbError) {
-        console.error("Database update failed.", dbError);
-        return; 
       }
-
-      // Badge Calculation
-      const playerMatches = await Match.find({ players: winner.userId });
-      const totalMatchesCount = playerMatches.length;
-      const winsCount = playerMatches.filter(m => String(m.winner) === String(winner.userId)).length;
-      let currentStreak = 0;
-      for (const m of playerMatches.sort((a, b) => b.createdAt - a.createdAt)) {
-        if (String(m.winner) === String(winner.userId)) currentStreak++; else break;
-      }
-
-      const oldBadges = calculateEarnedBadges(totalMatchesCount - 1, winsCount - 1, Math.max(0, currentStreak - 1), dbWinner.eloRating);
-      const newBadges = calculateEarnedBadges(totalMatchesCount, winsCount, currentStreak, dbWinner.eloRating + winnerGain);
-      newlyUnlockedBadges = newBadges.filter(b => !oldBadges.includes(b));
+    } catch {
+      for (const p of players) fail(socketById(p.socketId), 'Could not prepare the match.');
+    } finally {
+      for (const p of players) busy.delete(p.userId);
     }
-
-    const payload = {
-      winnerId: winner.socketId, 
-      winnerGain, 
-      loserLoss,
-      isForfeit,
-      isTimeoutWin,
-      reason: room.isPrivate ? `(Unranked Private Duel) ${reason || ''}` : reason,
-      newlyUnlockedBadges,
-      codes: { // === NEW: Send both players' synchronized code ===
-        [room.player1.socketId]: room.player1.codes || {},
-        [room.player2.socketId]: room.player2.codes || {}
-      }
-    };
-
-    if (isForfeit && disconnectTimers[loser.userId]) {
-      io.to(winner.socketId).emit('game_over', payload);
-    } else {
-      io.to(roomId).emit('game_over', payload);
-    }
-    
-    room.isFinished = true;
-    setTimeout(() => { delete activeRooms[roomId]; }, 10000); 
-
-    console.log(`Match recorded. Winner +${winnerGain}, Loser ${loserLoss}`);
-  } catch (error) {
-    console.error("Failed to process match results:", error);
   }
-};
 
-const createActiveMatch = async (p1, p2, resolvedTopic, io, options = {}) => {
-  const roomId = `room_${Math.random().toString(36).substring(2, 9)}`;
-  const qCount = p1.questionCount;
-  
-  try {
-    let randomProblems = [];
-    const isTopicAll = !resolvedTopic || resolvedTopic === 'All' || resolvedTopic === 'Any';
-
-    if (qCount === 1) {
-      const query = {};
-      if (!isTopicAll) query.$or = [{ topic: resolvedTopic }, { topics: resolvedTopic }];
-      randomProblems = await Problem.aggregate([{ $match: query }, { $sample: { size: 1 } }]);
-    } else {
-      let requiredDifficulties = [];
-      if (qCount === 2) requiredDifficulties = Math.random() > 0.5 ? ['Easy', 'Medium'] : ['Medium', 'Hard'];
-      else if (qCount === 3) requiredDifficulties = ['Easy', 'Medium', 'Hard'];
-
-      for (const diff of requiredDifficulties) {
-        const query = { difficulty: diff };
-        if (!isTopicAll) query.$or = [{ topic: resolvedTopic }, { topics: resolvedTopic }];
-        const res = await Problem.aggregate([{ $match: query }, { $sample: { size: 1 } }]);
-        if (res.length > 0) randomProblems.push(res[0]);
+  const tick = setInterval(() => {
+    const now = Date.now();
+    for (const [id, host] of invites) {
+      if (now - host.joinTime >= 600000) {
+        invites.delete(id);
+        fail(socketById(host.socketId), 'Invitation expired.');
       }
     }
-
-    if (randomProblems.length < qCount) {
-      const errorMsg = `Not enough ${resolvedTopic} problems in the databanks to fulfill this match format.`;
-      io.to(p1.socketId).emit('match_error', errorMsg);
-      io.to(p2.socketId).emit('match_error', errorMsg);
-      return; 
-    }
-
-    const serverStartTime = Date.now();
-    const duration = qCount * 1800; 
-
-    const problemsMap = {};
-    randomProblems.forEach(p => {
-      problemsMap[p.title] = p.difficulty === 'Hard' ? 500 : p.difficulty === 'Medium' ? 300 : 100;
-    });
-
-    activeRooms[roomId] = {
-      player1: { socketId: p1.socketId, userId: p1.userId, solved: 0, score: 0, lastSolveTime: 0, codes: {} },
-      player2: { socketId: p2.socketId, userId: p2.userId, solved: 0, score: 0, lastSolveTime: 0, codes: {} },
-      problemIds: randomProblems.map(p => p._id),
-      problemsMap: problemsMap, 
-      startTime: serverStartTime,
-      duration: duration,
-      isProcessing: false,
-      isFinished: false,
-      isPrivate: options.isPrivate || false // === NEW: Private duel flag ===
-    };
-
-    console.log(`⚔️ MATCH CREATED: ${p1.userId} vs ${p2.userId} in ${roomId}`);
-
-    const payload = { roomId, problemIds: activeRooms[roomId].problemIds, startTime: serverStartTime, duration };
-    io.to(p1.socketId).emit('match_found', payload);
-    io.to(p2.socketId).emit('match_found', payload);
-  } catch (error) {
-    console.error("Match Engine Creation Error:", error);
-  }
-};
-
-export const handleSockets = (io) => {
-  
-  if (!isMatchmakerRunning) {
-    isMatchmakerRunning = true;
-    setInterval(async () => {
-      if (queue.length < 2) return;
-
-      const now = Date.now();
-      queue.sort((a, b) => a.joinTime - b.joinTime);
-
-      for (let i = 0; i < queue.length; i++) {
-        const p1 = queue[i];
-        if (!p1) continue;
-
-        const p1WaitTime = Math.floor((now - p1.joinTime) / 1000);
-        const p1Range = Math.min(INITIAL_ELO_RANGE + (p1WaitTime * EXPANSION_PER_SECOND), MAX_ELO_RANGE);
-
-        for (let j = i + 1; j < queue.length; j++) {
-           const p2 = queue[j];
-           if (!p2) continue;
-           
-           if (p1.userId === p2.userId) continue; 
-           if (p1.questionCount !== p2.questionCount) continue; 
-           
-           const topicMatch = p1.topic === p2.topic || p1.topic === 'All' || p2.topic === 'All';
-           if (!topicMatch) continue;
-
-           const p2WaitTime = Math.floor((now - p2.joinTime) / 1000);
-           const p2Range = Math.min(INITIAL_ELO_RANGE + (p2WaitTime * EXPANSION_PER_SECOND), MAX_ELO_RANGE);
-
-           const eloDiff = Math.abs(p1.eloRating - p2.eloRating);
-           
-           if (eloDiff <= p1Range && eloDiff <= p2Range) {
-              queue.splice(j, 1);
-              queue.splice(i, 1);
-              i--; 
-              
-              const resolvedTopic = p1.topic !== 'All' ? p1.topic : p2.topic;
-              await createActiveMatch(p1, p2, resolvedTopic, io);
-              break; 
-           }
-        }
+    for (const a of queue.values()) {
+      for (const b of queue.values()) {
+        if (!compatible(a, b, now)) continue;
+        queue.delete(a.userId);
+        queue.delete(b.userId);
+        void start(a, b, false);
+        break;
       }
-    }, 2000);
-  }
+    }
+  }, 2000);
+
+  io.use(async (socket, next) => {
+    try {
+      socket.data.user = await authenticate(socket.handshake.auth?.token);
+      if (!socket.data.user) return next(new Error('Session expired'));
+      next();
+    } catch {
+      next(new Error('Service unavailable'));
+    }
+  });
 
   io.on('connection', (socket) => {
-    const userId = socket.handshake.auth?.userId || socket.handshake.query?.userId;
-    console.log(`User connected: ${socket.id} (User ID: ${userId || 'Unauthenticated'})`);
+    const { id: userId, username, expires } = socket.data.user;
+    const sessionTimer = setTimeout(
+      () => {
+        socket.emit('session_expired');
+        socket.disconnect(true);
+      },
+      Math.min(expires - Date.now(), 2147483647),
+    );
     io.emit('online_count', io.engine.clientsCount);
-
-    if (userId && disconnectTimers[userId]) {
-      clearTimeout(disconnectTimers[userId]);
-      delete disconnectTimers[userId];
-      
-      for (const [roomId, room] of Object.entries(activeRooms)) {
-        if (room.player1.userId === userId) {
-          room.player1.socketId = socket.id;
-          socket.join(roomId); 
-          socket.to(roomId).emit('battle_alert', { message: 'Opponent reconnected!', type: 'success' });
-        } else if (room.player2.userId === userId) {
-          room.player2.socketId = socket.id;
-          socket.join(roomId);
-          socket.to(roomId).emit('battle_alert', { message: 'Opponent reconnected!', type: 'success' });
-        }
-      }
+    const player = (room) => room?.players.find((p) => p.userId === userId && p.socketId === socket.id);
+    const unavailable = () =>
+      busy.has(userId) ||
+      active(userId) ||
+      queue.has(userId) ||
+      [...invites.values()].some((p) => p.userId === userId);
+    let joining = null;
+    let chats = [];
+    const current = active(userId);
+    const returning = current?.players.find((p) => p.userId === userId && p.grace);
+    if (returning && !current.finishing) {
+      clearTimeout(returning.grace);
+      returning.grace = null;
+      returning.socketId = socket.id;
+      socket.join(current.id);
+      socket.to(current.id).emit('battle_alert', { type: 'success', message: 'Opponent reconnected!' });
     }
 
-    socket.on('join_room', (roomId) => { 
-      socket.join(roomId); 
-      const room = activeRooms[roomId];
-      if (room) {
-        if (room.isFinished) return;
-
-        socket.emit('match_state', {
-          problemIds: room.problemIds,
-          startTime: room.startTime || Date.now(), 
-          duration: room.duration || 1800 
-        });
-      } else {
-        socket.emit('match_error', 'Invalid or expired match room.');
-      }
-    });
-
-    // === NEW: Silently save their code to RAM whenever they Run/Submit ===
-    socket.on('sync_code', ({ roomId, problemId, code }) => {
-      const room = activeRooms[roomId];
-      if (room && !room.isFinished) {
-        const targetPlayer = room.player1.socketId === socket.id ? room.player1 : room.player2;
-        if (!targetPlayer.codes) targetPlayer.codes = {};
-        targetPlayer.codes[problemId] = code;
-      }
-    });
-
-    socket.on('problem_solved', ({ roomId, problemTitle }) => {
-      const room = activeRooms[roomId];
-      if (room) {
-        const isPlayer1 = room.player1.socketId === socket.id;
-        const pointsEarned = room.problemsMap[problemTitle] || 100; 
-
-        if (isPlayer1) {
-          room.player1.solved += 1;
-          room.player1.score += pointsEarned; 
-          room.player1.lastSolveTime = Date.now();
-        } else {
-          room.player2.solved += 1;
-          room.player2.score += pointsEarned; 
-          room.player2.lastSolveTime = Date.now();
-        }
-      }
-
-      socket.to(roomId).emit('battle_alert', {
-        message: `⚠️ WARNING: Your opponent just secured "${problemTitle}"!`,
-        type: 'danger'
+    socket.on('join_room', (id) => {
+      const room = rooms.get(id);
+      const p = player(room);
+      if (!p || room.finishing) return fail(socket, 'Invalid or expired match room.');
+      socket.join(id);
+      socket.emit('match_state', {
+        problemIds: room.problemIds,
+        solved: [...p.solved],
+        startTime: room.startTime,
+        duration: room.duration,
+        isPrivate: room.isPrivate,
       });
     });
 
-    socket.on('send_chat', ({ roomId, message, senderName }) => {
-      const now = Date.now();
-      
-      const cleanMessage = xss(message);
-      const cleanSender = xss(senderName);
-      if (!cleanMessage.trim()) return;
-
-      if (!chatRateLimits[socket.id]) chatRateLimits[socket.id] = [];
-      chatRateLimits[socket.id] = chatRateLimits[socket.id].filter(time => now - time < 5000);
-      
-      if (chatRateLimits[socket.id].length >= 3) {
-        socket.emit('battle_alert', { 
-          message: '⚠️ Transmission blocked: Slow down! (Max 3 messages / 5s)', 
-          type: 'danger' 
-        });
-        return; 
-      }
-      
-      chatRateLimits[socket.id].push(now);
-      socket.to(roomId).emit('receive_chat', { message: cleanMessage, senderName: cleanSender, type: 'chat-opponent' });
-    });
-
-    // === NEW: PRIVATE DUEL EVENTS ===
-    socket.on('create_private_duel', async ({ userId, questionCount, topic }) => {
-      try {
-        const user = await User.findById(userId);
-        if (!user) return;
-        
-        const duelId = Math.random().toString(36).substring(2, 8).toUpperCase(); 
-        
-        // This is where the magic happens: Storing the host's choices!
-        privateDuels[duelId] = {
-          host: { 
-            socketId: socket.id, 
-            userId, 
-            eloRating: user.eloRating, 
-            questionCount, // Grabs the frontend state
-            topic          // Grabs the frontend state
-          },
-          createdAt: Date.now()
-        };
-        
-        socket.emit('private_duel_created', { duelId });
-      } catch (error) {
-        console.error("Duel creation failed:", error);
-      }
-    });
-
-    socket.on('join_private_duel', async ({ duelId, userId }) => {
-      try {
-        const code = duelId.trim().toUpperCase();
-        const duel = privateDuels[code];
-        
-        if (!duel) {
-          socket.emit('match_error', 'Invalid or expired Duel Code.');
-          return;
-        }
-        if (duel.host.userId === userId) {
-          socket.emit('match_error', 'You cannot duel yourself!');
-          return;
-        }
-
-        const host = duel.host;
-        const guest = { socketId: socket.id, userId, questionCount: host.questionCount }; // Inherit host settings
-        
-        delete privateDuels[code]; // Remove from waiting list
-        await createActiveMatch(host, guest, host.topic, io, { isPrivate: true });
-      } catch (error) {
-        console.error("Duel join failed:", error);
-      }
-    });
-
-    socket.on('cancel_private_duel', ({ duelId }) => {
-      if (privateDuels[duelId]) {
-        delete privateDuels[duelId];
-        console.log(`Private duel ${duelId} cancelled by host.`);
-      }
-    });
-
-    socket.on('join_queue', async (preferences) => {
-      try {
-        const user = await User.findById(preferences.userId);
-        if (!user) return;
-
-        for (const room of Object.values(activeRooms)) {
-          if (room.player1.userId === user._id.toString() || room.player2.userId === user._id.toString()) {
-            socket.emit('match_error', 'You are already in an active battle! Check your other tabs.');
-            return;
-          }
-        }
-
-        queue = queue.filter(u => u.userId !== preferences.userId);
-        
-        queue.push({
-          socketId: socket.id,
-          userId: preferences.userId,
-          eloRating: user.eloRating,
-          questionCount: preferences.questionCount,
-          topic: preferences.topic,
-          joinTime: Date.now()
-        });
-        
-      } catch (error) {
-        console.error("Failed to join queue:", error);
-      }
-    });
-
-    socket.on('leave_queue', () => { queue = queue.filter(user => user.socketId !== socket.id); });
-
-    socket.on('match_won', async (data) => {
-      const { roomId } = data;
-      const room = activeRooms[roomId];
-      if (!room || room.isProcessing) return; 
-      room.isProcessing = true;
-
-      const isPlayer1Winner = room.player1.socketId === socket.id;
-      const winner = isPlayer1Winner ? room.player1 : room.player2;
-      const loser = isPlayer1Winner ? room.player2 : room.player1;
-
-      await recordMatchResults(winner, loser, roomId, io);
-    });
-
-    socket.on('forfeit_match', async ({ roomId }) => {
-      const room = activeRooms[roomId];
-      if (!room || room.isProcessing) return; 
-      room.isProcessing = true;
-
-      const isPlayer1Loser = room.player1.socketId === socket.id;
-      const loser = isPlayer1Loser ? room.player1 : room.player2;
-      const winner = isPlayer1Loser ? room.player2 : room.player1;
-
-      await recordMatchResults(winner, loser, roomId, io, { isForfeit: true });
-    });
-
-    socket.on('match_timeout', async ({ roomId }) => {
-      const room = activeRooms[roomId];
-      if (!room || room.isProcessing) return; 
-      room.isProcessing = true; 
-
-      const p1 = room.player1;
-      const p2 = room.player2;
-
-      if (p1.solved === 0 && p2.solved === 0) {
-        await recordMatchResults(null, null, roomId, io, { isDraw: true, reason: 'Time is up! Neither player solved a problem.' });
+    socket.on('send_chat', (data) => {
+      const room = rooms.get(data?.roomId);
+      if (!player(room) || room.finishing || typeof data.message !== 'string' || data.message.length > 500)
         return;
-      }
-
-      let winner, loser, reason;
-      
-      if (p1.score > p2.score) {
-        winner = p1; loser = p2; reason = `Time is up! They secured higher difficulty algorithms (${p1.score} to ${p2.score} pts).`;
-      } else if (p2.score > p1.score) {
-        winner = p2; loser = p1; reason = `Time is up! They secured higher difficulty algorithms (${p2.score} to ${p1.score} pts).`;
-      } 
-      else {
-        if (p1.lastSolveTime < p2.lastSolveTime) {
-          winner = p1; loser = p2; reason = `Time is up! Scores tied at ${p1.score} pts, but they submitted faster!`;
-        } else {
-          winner = p2; loser = p1; reason = `Time is up! Scores tied at ${p2.score} pts, but they submitted faster!`;
-        }
-      }
-
-      await recordMatchResults(winner, loser, roomId, io, { isTimeoutWin: true, reason });
+      const message = xss(data.message.trim());
+      if (!message) return;
+      const now = Date.now();
+      chats = chats.filter((t) => now - t < 5000);
+      if (chats.length >= 3)
+        return socket.emit('battle_alert', { type: 'danger', message: 'Wait before sending more messages.' });
+      chats.push(now);
+      socket.to(room.id).emit('receive_chat', { message, senderName: username, type: 'chat-opponent' });
     });
 
-    socket.on('disconnect', () => {
-      queue = queue.filter(user => user.socketId !== socket.id);
-      delete chatRateLimits[socket.id];
-
-      if (!userId) return; 
-
-      let targetRoomId = null;
-      let room = null;
-
-      for (const [roomId, roomData] of Object.entries(activeRooms)) {
-        if (roomData.player1.socketId === socket.id || roomData.player2.socketId === socket.id) {
-          targetRoomId = roomId;
-          room = roomData;
-          break;
-        }
-      }
-
-      if (room) {
-        socket.to(targetRoomId).emit('battle_alert', { 
-          message: '⚠️ Opponent disconnected! Waiting 60s for reconnection...', 
-          type: 'danger' 
+    socket.on('join_queue', async (prefs) => {
+      if (joining || unavailable() || !validPreferences(prefs))
+        return fail(socket, 'Check your preferences and other active games.');
+      const request = Symbol();
+      joining = request;
+      try {
+        const user = await User.findById(userId).select('eloRating').lean();
+        if (joining !== request || !socket.connected) return;
+        if (!user || unavailable()) return fail(socket, 'Already waiting or playing.');
+        queue.set(userId, {
+          userId,
+          socketId: socket.id,
+          eloRating: user.eloRating,
+          questionCount: prefs.questionCount,
+          topic: prefs.topic,
+          joinTime: Date.now(),
         });
-
-        disconnectTimers[userId] = setTimeout(async () => {
-          const currentRoom = activeRooms[targetRoomId];
-          if (!currentRoom || currentRoom.isProcessing) return;
-          currentRoom.isProcessing = true;
-
-          const isPlayer1Loser = currentRoom.player1.userId === userId;
-          const loser = isPlayer1Loser ? currentRoom.player1 : currentRoom.player2;
-          const winner = isPlayer1Loser ? currentRoom.player2 : currentRoom.player1;
-
-          await recordMatchResults(winner, loser, targetRoomId, io, { isForfeit: true });
-          delete disconnectTimers[userId];
-        }, 60000); 
+      } catch {
+        fail(socket, 'Queue unavailable.');
+      } finally {
+        if (joining === request) joining = null;
       }
+    });
+    const leave = () => {
+      joining = null;
+      if (queue.get(userId)?.socketId === socket.id) queue.delete(userId);
+    };
+    socket.on('leave_queue', leave);
+    socket.on('create_private_duel', (prefs) => {
+      if (joining || unavailable() || !validPreferences(prefs))
+        return fail(socket, 'Cancel your other game or invitation first.');
+      let duelId = inviteCode();
+      while (invites.has(duelId)) duelId = inviteCode();
+      invites.set(duelId, {
+        userId,
+        socketId: socket.id,
+        questionCount: prefs.questionCount,
+        topic: prefs.topic,
+        joinTime: Date.now(),
+      });
+      socket.emit('private_duel_created', { duelId });
+    });
+    socket.on('cancel_private_duel', (data) => {
+      for (const [id, host] of invites) {
+        if (host.socketId === socket.id && (!data?.duelId || data.duelId === id)) invites.delete(id);
+      }
+    });
+    socket.on('join_private_duel', (data) => {
+      const id = typeof data?.duelId === 'string' ? data.duelId.trim().toUpperCase() : '';
+      const host = invites.get(id);
+      if (!host || joining || unavailable() || host.userId === userId)
+        return fail(socket, 'Invalid invite or already playing.');
+      invites.delete(id);
+      void start(host, { userId, socketId: socket.id, topic: host.topic }, true);
+    });
+    socket.on('forfeit_match', (data) => {
+      const room = rooms.get(data?.roomId);
+      const p = player(room);
+      if (p)
+        void finish(
+          room,
+          room.players.find((other) => other !== p),
+          { isForfeit: true },
+        );
+    });
+    socket.on('disconnect', () => {
+      clearTimeout(sessionTimer);
+      leave();
+      for (const [id, p] of invites) if (p.socketId === socket.id) invites.delete(id);
       io.emit('online_count', io.engine.clientsCount);
+      const room = active(userId);
+      const p = player(room);
+      if (!p || room.finishing) return;
+      socket
+        .to(room.id)
+        .emit('battle_alert', { type: 'danger', message: 'Opponent disconnected. Waiting 60 seconds.' });
+      p.grace = setTimeout(() => {
+        const other = room.players.find((o) => o !== p);
+        void finish(room, other.grace ? null : other, { isForfeit: true, reason: 'Connection lost.' });
+      }, 60000);
     });
   });
-};
+
+  // The authenticated HTTP execution handler is the only caller. Recheck after judging.
+  function attempt(userId, roomId, problemId) {
+    const room = rooms.get(roomId);
+    if (!room || room.finishing || Date.now() >= room.startTime + room.duration * 1000) return null;
+    const p = room.players.find((o) => o.userId === userId);
+    const index = room.problemIds.indexOf(problemId);
+    if (!p || index < 0 || p.solved.has(problemId)) return null;
+    return { room, p, problem: room.problems[index] };
+  }
+
+  async function accept(userId, roomId, problemId, code) {
+    const entry = attempt(userId, roomId, problemId);
+    if (!entry) return false;
+    const { p, room, problem } = entry;
+    p.codes[problemId] = code;
+    p.solved.add(problemId);
+    p.score += points[problem.difficulty];
+    p.lastSolveTime = Date.now();
+    if (p.solved.size === room.problemIds.length) await finish(room, p);
+    else
+      socketById(p.socketId)
+        ?.to(roomId)
+        .emit('battle_alert', { type: 'danger', message: 'Opponent solved ' + problem.title });
+    return true;
+  }
+
+  return {
+    attempt,
+    accept,
+    close() {
+      clearInterval(tick);
+      for (const room of rooms.values()) {
+        clearTimeout(room.deadline);
+        for (const p of room.players) clearTimeout(p.grace);
+      }
+      rooms.clear();
+    },
+  };
+}

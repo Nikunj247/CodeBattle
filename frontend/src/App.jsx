@@ -1,25 +1,26 @@
-import React from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { SocketProvider } from './context/SocketContext';
-import { AuthProvider, useAuth } from './context/AuthContext';
+import { lazy, Suspense } from 'react';
+import { useAuth } from './context/contexts';
+import { AuthProvider } from './context/AuthContext';
 import { QueueProvider } from './context/QueueContext'; // <-- ADDED THIS
 
 import Navbar from './components/Navbar';
-import Contest from './pages/Contest'; 
-import Dashboard from './pages/Dashboard';
-import Arena from './pages/Arena';
-import Problems from './pages/Problems';
-import Leaderboard from './pages/Leaderboard';
-import Auth from './pages/Auth';
-import RankedArena from './pages/RankedArena';
+const Contest = lazy(() => import('./pages/Contest'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const Arena = lazy(() => import('./pages/Arena'));
+const Problems = lazy(() => import('./pages/Problems'));
+const Leaderboard = lazy(() => import('./pages/Leaderboard'));
+const Auth = lazy(() => import('./pages/Auth'));
+const RankedArena = lazy(() => import('./pages/RankedArena'));
 import LandingPage from './pages/LandingPage';
 
 const ProtectedRoute = ({ children }) => {
   const { user } = useAuth();
-  
+
   // If no user is logged in, redirect them to the Landing page
   if (!user) return <Navigate to="/" replace />;
-  
+
   // If they are logged in, let them through to the page
   return children;
 };
@@ -45,63 +46,66 @@ function App() {
       <SocketProvider>
         <Router>
           {/* QueueProvider MUST be inside Router because it uses useNavigate internally */}
-          <QueueProvider> 
+          <QueueProvider>
             <Layout>
+              <Suspense fallback={<p className="p-6" role="status">Loading…</p>}>
               <Routes>
                 {/* === PUBLIC ROUTES === */}
-                <Route path="/" element={<LandingPage />} /> 
+                <Route path="/" element={<LandingPage />} />
                 <Route path="/auth" element={<Auth />} />
 
                 {/* === PROTECTED ROUTES (Must be logged in) === */}
-                <Route 
-                  path="/dashboard" 
+                <Route
+                  path="/dashboard"
                   element={
                     <ProtectedRoute>
                       <Dashboard />
                     </ProtectedRoute>
-                  } 
+                  }
                 />
-                <Route 
-                  path="/arena/:roomId?" 
+                <Route
+                  path="/arena/:roomId?"
                   element={
                     <ProtectedRoute>
                       <Arena />
                     </ProtectedRoute>
-                  } 
+                  }
                 />
-                <Route 
-                  path="/contest/:roomId" 
+                <Route
+                  path="/contest/:roomId"
                   element={
                     <ProtectedRoute>
                       <RankedArena />
                     </ProtectedRoute>
-                  } 
+                  }
                 />
-                <Route 
-                  path="/contest" 
+                <Route
+                  path="/contest"
                   element={
                     <ProtectedRoute>
                       <Contest />
                     </ProtectedRoute>
-                  } 
+                  }
                 />
-                <Route 
-                  path="/problems" 
+                <Route
+                  path="/problems"
                   element={
                     <ProtectedRoute>
                       <Problems />
                     </ProtectedRoute>
-                  } 
+                  }
                 />
-                <Route 
-                  path="/leaderboard" 
+                <Route
+                  path="/leaderboard"
                   element={
                     <ProtectedRoute>
                       <Leaderboard />
                     </ProtectedRoute>
-                  } 
+                  }
                 />
+              <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
+              </Suspense>
             </Layout>
           </QueueProvider>
         </Router>
