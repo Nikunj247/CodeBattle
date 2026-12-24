@@ -1,4 +1,5 @@
 import express from 'express';
+import mongoose from 'mongoose';
 import cors from 'cors';
 import { createServer } from 'node:http';
 import { Server } from 'socket.io';
@@ -45,6 +46,10 @@ export function createApp({ judge } = {}) {
     next();
   });
   app.use(cors({ origin: [...origins] }));
+  app.get('/healthz', (req, res) => {
+    const connected = mongoose.connection.readyState === 1;
+    res.status(connected ? 200 : 503).json({ status: connected ? 'ok' : 'unavailable' });
+  });
   app.use(express.json({ limit: '96kb' }));
   const limit = (windowMs, max, options = {}) =>
     rateLimit({

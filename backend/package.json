@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node --test test/rules.test.js",
+    "test": "node --test test/rules.test.js test/startup.test.js",
     "test:integration": "node --test test/integration.test.js",
     "seed:local": "node scripts/seed.js"
   },

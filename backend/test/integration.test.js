@@ -51,6 +51,11 @@ test('Isolated replica, HTTP and live sockets', { timeout: 90000 }, async (t) =>
     for (const s of sockets) s.disconnect();
     await app.close();
   });
+  await t.test('Readiness succeeds with the local replica connected', async () => {
+    const response = await fetch(url + '/healthz');
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: 'ok' });
+  });
   async function api(path, token, body, expected = 200, headers = {}) {
     const r = await fetch(url + '/api/' + path, {
       method: body ? 'POST' : 'GET',
